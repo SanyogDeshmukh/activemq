@@ -46,7 +46,7 @@ jobs:
 
     strategy:
       matrix:
-        os: [ ubuntu-24.04, macos-26, windows-2025 ]
+        os: [ ub24.04-s390x ]
         java-version: [ 17, 21, 25, 27 ]
 
     runs-on: ${{ matrix.os }}
@@ -75,7 +75,7 @@ jobs:
 
     timeout-minutes: 180
 
-    runs-on: ubuntu-24.04
+    runs-on: ub24.04-s390x
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

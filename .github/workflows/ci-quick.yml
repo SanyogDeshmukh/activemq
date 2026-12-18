@@ -102,11 +102,3 @@ jobs:
           report_individual_runs: true
           report_suite_logs: error
           files: '**/target/surefire-reports/*.xml'
-      - name: Publish Test Results (Linux)
-        if: always() && runner.os == 'Linux' && runner.arch == 's390x'
-        uses: EnricoMi/publish-unit-test-result-action/linux@da5b7be67623cd59bbbd1a0ce4f022050a55605f # v2.26.0
-        with:
-          large_files: true
-          report_individual_runs: true
-          report_suite_logs: error
-          files: '**/target/surefire-reports/*.xml'

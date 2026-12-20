@@ -107,6 +107,11 @@ public class BrokerView implements BrokerViewMBean {
     }
 
     @Override
+    public long getInvalidConnectionUserIdTakeoverCount() {
+        return brokerService.getInvalidConnectionUserIdTakeoverCount();
+    }
+
+    @Override
     public void gc() throws Exception {
         brokerService.getBroker().gc();
         try {
@@ -292,23 +297,29 @@ public class BrokerView implements BrokerViewMBean {
 
     @Override
     public void resetStatistics() {
+        brokerService.resetInvalidConnectionUserIdTakeoverCount();
         safeGetBroker().getDestinationStatistics().reset();
         brokerService.resetInvalidXATransactionOwnerIdCount();
         brokerService.resetOpenTransactionLimitExceededCount();
+        brokerService.resetInvalidTransactionIdCount();
     }
 
     @Override
     public void enableStatistics() {
+        brokerService.setInvalidConnectionUserIdTakeoverStatisticEnabled(true);
         safeGetBroker().getDestinationStatistics().setEnabled(true);
         brokerService.setInvalidXATransactionOwnerIdStatisticEnabled(true);
         brokerService.setOpenTransactionLimitExceededStatisticEnabled(true);
+        brokerService.setInvalidTransactionIdStatisticEnabled(true);
     }
 
     @Override
     public void disableStatistics() {
+        brokerService.setInvalidConnectionUserIdTakeoverStatisticEnabled(false);
         safeGetBroker().getDestinationStatistics().setEnabled(false);
         brokerService.setInvalidXATransactionOwnerIdStatisticEnabled(false);
         brokerService.setOpenTransactionLimitExceededStatisticEnabled(false);
+        brokerService.setInvalidTransactionIdStatisticEnabled(false);
     }
 
     @Override
@@ -754,6 +765,11 @@ public class BrokerView implements BrokerViewMBean {
     @Override
     public long getOpenTransactionLimitExceededCount() {
         return brokerService.getOpenTransactionLimitExceededCount();
+    }
+
+    @Override
+    public long getInvalidTransactionIdCount() {
+        return brokerService.getInvalidTransactionIdCount();
     }
 
 }

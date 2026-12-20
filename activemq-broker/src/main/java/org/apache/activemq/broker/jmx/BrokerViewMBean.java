@@ -69,6 +69,12 @@ public interface BrokerViewMBean extends Service {
     long getTotalConnectionsCount();
 
     /**
+     * @return The number of connects refused because the connection id is in use by a different user.
+     */
+    @MBeanInfo("The number of connects refused because the connection id is in use by a different user")
+    long getInvalidConnectionUserIdTakeoverCount();
+
+    /**
      * The Broker will flush it's caches so that the garbage collector can
      * reclaim more memory.
      *
@@ -377,6 +383,9 @@ public interface BrokerViewMBean extends Service {
 
     @MBeanInfo(value="The number of transaction begins refused because the per-connection or broker-wide open transaction limit was reached")
     long getOpenTransactionLimitExceededCount();
+
+    @MBeanInfo(value="The number of commands refused because the transaction id did not belong to the client")
+    long getInvalidTransactionIdCount();
 
     @MBeanInfo("Dedicated Task Runner enabled.")
     boolean isDedicatedTaskRunner();

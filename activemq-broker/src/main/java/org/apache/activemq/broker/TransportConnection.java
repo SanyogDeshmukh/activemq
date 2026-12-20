@@ -20,20 +20,28 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.Socket;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.transaction.xa.XAException;
 import javax.transaction.xa.XAResource;
@@ -61,6 +69,7 @@ import org.apache.activemq.command.ExceptionResponse;
 import org.apache.activemq.command.FlushCommand;
 import org.apache.activemq.command.IntegerResponse;
 import org.apache.activemq.command.KeepAliveInfo;
+import org.apache.activemq.command.LocalTransactionId;
 import org.apache.activemq.command.Message;
 import org.apache.activemq.command.MessageAck;
 import org.apache.activemq.command.MessageDispatch;
@@ -78,6 +87,7 @@ import org.apache.activemq.command.ShutdownInfo;
 import org.apache.activemq.command.TransactionId;
 import org.apache.activemq.command.TransactionInfo;
 import org.apache.activemq.command.WireFormatInfo;
+import org.apache.activemq.command.XATransactionId;
 import org.apache.activemq.network.DemandForwardingBridge;
 import org.apache.activemq.network.MBeanNetworkListener;
 import org.apache.activemq.network.NetworkBridgeConfiguration;
@@ -110,12 +120,20 @@ import org.apache.activemq.util.XASupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.slf4j.event.Level;
 
 
 public class TransportConnection implements Connection, Task, CommandVisitor {
     private static final Logger LOG = LoggerFactory.getLogger(TransportConnection.class);
     private static final Logger TRANSPORTLOG = LoggerFactory.getLogger(TransportConnection.class.getName() + ".Transport");
     private static final Logger SERVICELOG = LoggerFactory.getLogger(TransportConnection.class.getName() + ".Service");
+    private static final String INVALID_CONNECTION_ID = "Invalid connection id.";
+    private static final String INVALID_TRANSACTION_ID = "Invalid transaction id.";
+    // Control characters and the Unicode line and paragraph separators.
+    private static final Pattern LOG_CONTROL_CHARACTERS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
+    // A whole pair is one character for the pattern, so this matches only a half without the other.
+    private static final Pattern HALF_SURROGATE_PAIR = Pattern.compile("\\p{Cs}");
+    private static final int MAX_LOGGED_CLIENT_TEXT = 128;
     // Keeps track of the broker and connector that created this connection.
     protected final Broker broker;
     protected final BrokerService brokerService;
@@ -141,6 +159,8 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     // Set once a begin on this connection is refused by an open transaction limit;
     // until then commands skip the refused transaction lookup.
     private volatile boolean beginRefused;
+    private final AtomicBoolean invalidTransactionIdWarned = new AtomicBoolean();
+    private final AtomicBoolean invalidConnectionIdWarned = new AtomicBoolean();
     private final ConnectionStatistics statistics = new ConnectionStatistics();
     private boolean manageable;
     private boolean slow;
@@ -148,6 +168,10 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     private boolean blockedCandidate;
     private boolean blocked;
     private boolean connected;
+    // Set once the connect is refused because its connection id is in use. A later connect can
+    // be accepted, so the commands that follow are not answered with errors until this
+    // connection is closed. A failover client then sends them again when it reconnects.
+    private volatile boolean connectionIdInUse;
     private boolean active;
 
     // state management around pending stop
@@ -158,8 +182,16 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     private final AtomicInteger status = new AtomicInteger(NEW);
 
     private long timeStamp;
+    // Set once the cleanup has a thread. A stop that finds none leaves the connection as it was.
     private final AtomicBoolean stopping = new AtomicBoolean(false);
+    // Released when the cleanup has run, and not when a stop finds no thread to run on.
     private final CountDownLatch stopped = new CountDownLatch(1);
+    // Released when a stop ends, with or without the cleanup. A stop that finds no thread
+    // leaves the connection open, and puts a new latch here for the stop that tries again.
+    // The lock keeps the latch and stopAsked in step.
+    private CountDownLatch stopAttempt = new CountDownLatch(1);
+    private boolean stopAsked;
+    private final Object stopAttemptLock = new Object();
     private final AtomicBoolean asyncException = new AtomicBoolean(false);
     private final Map<ProducerId, ProducerBrokerExchange> producerExchanges = new HashMap<>();
     private final Map<ConsumerId, ConsumerBrokerExchange> consumerExchanges = new HashMap<>();
@@ -172,6 +204,8 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     private final TaskRunnerFactory taskRunnerFactory;
     private final TaskRunnerFactory stopTaskRunnerFactory;
     private TransportConnectionStateRegister connectionStateRegister = new SingleTransportConnectionStateRegister();
+    // The connects of this transport that the broker has not answered yet. Guarded by this.
+    private final Set<ConnectionId> connecting = new HashSet<>();
     private final ReentrantReadWriteLock serviceLock = new ReentrantReadWriteLock();
     private String duplexNetworkConnectorId;
     private final long connectedTimestamp;
@@ -319,9 +353,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         } else if (!stopping.get() && !inServiceException) {
             inServiceException = true;
             try {
-                if (BrokerService.isOpenTransactionLimitExceeded(e)) {
-                    // Counted by the broker; a client can repeat a refused begin at will,
-                    // so do not warn on every attempt.
+                if (BrokerService.isOpenTransactionLimitExceeded(e) || isInvalidTransactionId(e) || isInvalidConnectionId(e)) {
+                    // Counted or already warned of by the broker; a client can repeat a refused
+                    // command at will, so do not warn on every attempt.
                     SERVICELOG.debug("Async error occurred: {}", e.getMessage());
                 } else if (SERVICELOG.isDebugEnabled()) {
                     SERVICELOG.debug("Async error occurred: {}", e.getMessage(), e);
@@ -350,6 +384,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         // steady-state per-command cost is a single allocation-free MDC.get.
         if (!connectorUriString.equals(MDC.get("activemq.connector"))) {
             MDC.put("activemq.connector", connectorUriString);
+        }
+        if (connectionIdInUse) {
+            return null;
         }
         Response response = null;
         boolean responseRequired = command.isResponseRequired();
@@ -393,18 +430,21 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         }
         // The context may have been flagged so that the response is not
         // sent.
+        ConnectionContext context = this.context;
         if (context != null) {
             if (context.isDontSendReponse()) {
                 context.setDontSendReponse(false);
                 response = null;
             }
-            context = null;
+            this.context = null;
         }
         return response;
     }
 
     private void forceRollbackOnlyOnFailedAsyncTransactionOp(Throwable e, Command command) {
-        if (brokerService.isRollbackOnlyOnAsyncException() && !(e instanceof IOException) && isInTransaction(command)) {
+        // A refused id does not name a transaction of the client, so there is none to mark.
+        if (brokerService.isRollbackOnlyOnAsyncException() && !(e instanceof IOException) && !isInvalidTransactionId(e)
+                && isInTransaction(command)) {
             Transaction transaction = getActiveTransaction(command);
             if (transaction != null && !transaction.isRollbackOnly()) {
                 LOG.debug("on async exception, force rollback of transaction for: {}", command, e);
@@ -478,16 +518,94 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         return null;
     }
 
+    /**
+     * The stores know the unfinished work of a transaction only by its id, for all connections,
+     * so each connection has ids of its own: a local id has the connection id of the command and a
+     * number that is not reserved for the broker. An XA id can be any that the store does not use
+     * itself for local transactions. A command for a connection that is not registered on this
+     * transport fails, here or when its connection, producer or consumer is looked up. Every
+     * command of a client with a transaction id comes through here. This is not checked in the
+     * TransactionBroker, where the broker and plugins begin their own transactions (see
+     * ConnectionContext.nextInternalTransactionId).
+     */
+    private void checkTransactionId(String connectionId, TransactionId transactionId) throws XAException {
+        if (transactionId instanceof LocalTransactionId txid ? isOwnTransactionId(connectionId, txid) : !isReservedXaId(transactionId)) {
+            return;
+        }
+        TransportConnectionState cs = lookupConnectionState(connectionId);
+        if (cs == null) {
+            // The lookup throws this itself, unless the transport has more than one connection.
+            throw new IllegalStateException("Cannot lookup a connection that had not been registered: " + connectionId);
+        }
+        ConnectionInfo connectionInfo = cs.getInfo();
+        statistics.getInvalidTransactionIds().increment();
+        logInvalidTransactionId(connectionInfo, transactionId);
+        // The same error for every such id. The log has the details.
+        if (transactionId.isXATransaction()) {
+            throw Transaction.newXAException(INVALID_TRANSACTION_ID, XAException.XAER_INVAL);
+        }
+        throw new IllegalArgumentException(INVALID_TRANSACTION_ID);
+    }
+
+    private static boolean isOwnTransactionId(String connectionId, LocalTransactionId txid) {
+        return txid.getConnectionId() != null && connectionId.equals(txid.getConnectionId().getValue())
+                && !ConnectionContext.isInternalTransactionId(txid);
+    }
+
+    /** A store can keep local transactions under XA ids, MultiKahaDB does. */
+    private boolean isReservedXaId(TransactionId transactionId) {
+        TransactionBroker transactionBroker = brokerService.getTransactionBroker();
+        return transactionId != null && transactionBroker != null && transactionBroker.isReservedTransactionId(transactionId);
+    }
+
+    private static boolean isInvalidTransactionId(Throwable e) {
+        return (e instanceof IllegalArgumentException || e instanceof XAException)
+                && e.getMessage() != null && e.getMessage().startsWith(INVALID_TRANSACTION_ID);
+    }
+
+    /**
+     * Logs the details that are not in the response. Only the first refusal on a connection is a
+     * warning, because a client can repeat the command.
+     */
+    private void logInvalidTransactionId(ConnectionInfo connectionInfo, TransactionId transactionId) {
+        Level level = invalidTransactionIdWarned.compareAndSet(false, true) ? Level.WARN : Level.DEBUG;
+        if (SERVICELOG.isEnabledForLevel(level)) {
+            SERVICELOG.atLevel(level).log("Refused transaction {}: the id does not belong to the client."
+                            + " Connection: {}, client id: {}, user: {}, address: {}."
+                            + " Further refusals on this connection are logged at debug level.",
+                    forLog(transactionId), forLog(connectionInfo.getConnectionId()),
+                    forLog(connectionInfo.getClientId()), forLog(connectionInfo.getUserName()), getRemoteAddress());
+        }
+    }
+
+    /** Client supplied text, cut to a limit, with control characters replaced and half surrogate pairs spelled out. */
+    private static String forLog(Object clientText) {
+        String text;
+        try {
+            text = String.valueOf(clientText);
+        } catch (RuntimeException e) {
+            text = "incomplete"; // an XA id without its parts
+        }
+        if (text.length() > MAX_LOGGED_CLIENT_TEXT) {
+            text = text.substring(0, MAX_LOGGED_CLIENT_TEXT) + "...";
+        }
+        text = LOG_CONTROL_CHARACTERS.matcher(text).replaceAll("_");
+        // Half of a surrogate pair would be written as a '?', and the text would read as another one.
+        return HALF_SURROGATE_PAIR.matcher(text).replaceAll(
+                half -> Matcher.quoteReplacement(String.format("\\u%04X", (int) half.group().charAt(0))));
+    }
+
     @Override
     public Response processBeginTransaction(TransactionInfo info) throws Exception {
         TransportConnectionState cs = lookupConnectionState(info.getConnectionId());
-        context = null;
-        if (cs != null) {
-            context = cs.getContext();
-        }
+        // Read the context through a local, as processCommitTransaction does: a connect of
+        // the same transport that is being set up puts its own context in the shared field.
+        ConnectionContext connectionContext = cs != null ? cs.getContext() : null;
+        context = connectionContext;
         if (cs == null) {
             throw new NullPointerException("Context is null");
         }
+        checkTransactionId(info.getConnectionId().getValue(), info.getTransactionId());
         // Only local transactions are limited per connection; XA transactions
         // count toward the broker-wide limit only.
         int limit = brokerService.getMaxOpenLocalTransactionsPerConnection();
@@ -499,7 +617,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         // A replayed BEGIN is already open.
         if (added == TransportConnectionState.TransactionStateAdd.ADDED) {
             try {
-                broker.beginTransaction(context, info.getTransactionId());
+                broker.beginTransaction(connectionContext, info.getTransactionId());
             } catch (Exception e) {
                 cs.removeTransactionState(info.getTransactionId());
                 if (BrokerService.isOpenTransactionLimitExceeded(e)) {
@@ -586,13 +704,12 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     @Override
     public Response processPrepareTransaction(TransactionInfo info) throws Exception {
         TransportConnectionState cs = lookupConnectionState(info.getConnectionId());
-        context = null;
-        if (cs != null) {
-            context = cs.getContext();
-        }
+        ConnectionContext connectionContext = cs != null ? cs.getContext() : null;
+        context = connectionContext;
         if (cs == null) {
             throw new NullPointerException("Context is null");
         }
+        checkTransactionId(info.getConnectionId().getValue(), info.getTransactionId());
         TransactionState transactionState = cs.getTransactionState(info.getTransactionId());
         if (transactionState == null) {
             String reason = beginRefused ? cs.getRefusedTransaction(info.getTransactionId()) : null;
@@ -607,7 +724,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         }
         int result;
         try {
-            result = broker.prepareTransaction(context, info.getTransactionId());
+            result = broker.prepareTransaction(connectionContext, info.getTransactionId());
         } catch (XAException e) {
             if (XASupport.isRollbackCode(e.errorCode)) {
                 // XA_RB* means the broker has rolled back the branch; no completion command will follow.
@@ -642,6 +759,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         // shared context field, which the finally block below would then read.
         ConnectionContext connectionContext = cs.getContext();
         context = connectionContext;
+        checkTransactionId(info.getConnectionId().getValue(), info.getTransactionId());
         if (beginRefused) {
             // The client drops the transaction after a failed commit, so forget it.
             String reason = cs.removeRefusedTransaction(info.getTransactionId());
@@ -664,35 +782,45 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     @Override
     public Response processRollbackTransaction(TransactionInfo info) throws Exception {
         TransportConnectionState cs = lookupConnectionState(info.getConnectionId());
-        context = cs.getContext();
+        ConnectionContext connectionContext = cs.getContext();
+        context = connectionContext;
+        checkTransactionId(info.getConnectionId().getValue(), info.getTransactionId());
         if (beginRefused && cs.removeRefusedTransaction(info.getTransactionId()) != null) {
             // The begin was refused, so there is nothing to roll back.
             return null;
         }
         cs.removeTransactionState(info.getTransactionId());
-        broker.rollbackTransaction(context, info.getTransactionId());
+        broker.rollbackTransaction(connectionContext, info.getTransactionId());
         return null;
     }
 
     @Override
     public Response processForgetTransaction(TransactionInfo info) throws Exception {
         TransportConnectionState cs = lookupConnectionState(info.getConnectionId());
-        context = cs.getContext();
-        broker.forgetTransaction(context, info.getTransactionId());
+        ConnectionContext connectionContext = cs.getContext();
+        context = connectionContext;
+        checkTransactionId(info.getConnectionId().getValue(), info.getTransactionId());
+        broker.forgetTransaction(connectionContext, info.getTransactionId());
         return null;
     }
 
     @Override
     public Response processRecoverTransactions(TransactionInfo info) throws Exception {
         TransportConnectionState cs = lookupConnectionState(info.getConnectionId());
-        context = cs.getContext();
-        TransactionId[] preparedTransactions = broker.getPreparedTransactions(context);
-        return new DataArrayResponse(preparedTransactions);
+        ConnectionContext connectionContext = cs.getContext();
+        context = connectionContext;
+        TransactionId[] preparedTransactions = broker.getPreparedTransactions(connectionContext);
+        // The store completes its own transactions, or an operator does over JMX. The client cannot.
+        return new DataArrayResponse(Arrays.stream(preparedTransactions)
+                .filter(transactionId -> !isReservedXaId(transactionId)).toArray(XATransactionId[]::new));
     }
 
     @Override
     public Response processMessage(Message messageSend) throws Exception {
         ProducerId producerId = messageSend.getProducerId();
+        if (messageSend.getTransactionId() != null) {
+            checkTransactionId(producerId.getConnectionId(), messageSend.getTransactionId());
+        }
         if (beginRefused && messageSend.getTransactionId() != null) {
             rejectIfBeginRefused(lookupConnectionState(producerId), messageSend.getTransactionId());
         }
@@ -705,6 +833,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
 
     @Override
     public Response processMessageAck(MessageAck ack) throws Exception {
+        if (ack.getTransactionId() != null) {
+            checkTransactionId(ack.getConsumerId().getConnectionId(), ack.getTransactionId());
+        }
         if (beginRefused && ack.isInTransaction()) {
             rejectIfBeginRefused(lookupConnectionState(ack.getConsumerId()), ack.getTransactionId());
         }
@@ -914,43 +1045,101 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         return null;
     }
 
+    /**
+     * The stores write the connection id of a local transaction in UTF-8. Half of a surrogate pair
+     * has no UTF-8 form and is written as a '?', so the stores could not tell the transactions of two
+     * such connections apart. Every other id has a UTF-8 form of its own.
+     */
+    private void checkConnectionId(ConnectionInfo info) {
+        String connectionId = info.getConnectionId() != null ? info.getConnectionId().getValue() : null;
+        if (connectionId != null && StandardCharsets.UTF_8.newEncoder().canEncode(connectionId)) {
+            return;
+        }
+        // Only the first refusal is a warning, because a client can repeat the command.
+        Level level = invalidConnectionIdWarned.compareAndSet(false, true) ? Level.WARN : Level.DEBUG;
+        if (SERVICELOG.isEnabledForLevel(level)) {
+            SERVICELOG.atLevel(level).log("Refused connection {}: the connection id is missing or has no UTF-8 form."
+                            + " Client id: {}, user: {}, address: {}."
+                            + " Further refusals on this connection are logged at debug level.",
+                    forLog(connectionId), forLog(info.getClientId()), forLog(info.getUserName()), getRemoteAddress());
+        }
+        // Nothing is registered for the connection yet, so there is nothing to undo or to close.
+        throw new IllegalArgumentException(INVALID_CONNECTION_ID);
+    }
+
+    private static boolean isInvalidConnectionId(Throwable e) {
+        return e instanceof IllegalArgumentException && INVALID_CONNECTION_ID.equals(e.getMessage());
+    }
+
     @Override
     public Response processAddConnection(ConnectionInfo info) throws Exception {
+        checkConnectionId(info);
         // Older clients should have been defaulting this field to true.. but
         // they were not.
         if (wireFormatInfo != null && wireFormatInfo.getVersion() <= 2) {
             info.setClientMaster(true);
         }
-        TransportConnectionState state;
-        // Make sure 2 concurrent connections by the same ID only generate 1
-        // TransportConnectionState object.
-        synchronized (brokerConnectionStates) {
-            state = (TransportConnectionState) brokerConnectionStates.get(info.getConnectionId());
-            if (state == null) {
-                state = new TransportConnectionState(info, this);
-                brokerConnectionStates.put(info.getConnectionId(), state);
-            }
-            state.incrementReference();
+        // A connect can have waited for the cleanup of its own transport, when the client sent
+        // it right after its shutdown. No later stop would remove that connection again.
+        if (stopping.get()) {
+            throw new IllegalStateException("The transport of this connection is closing.");
         }
-        // If there are 2 concurrent connections for the same connection id,
-        // then last one in wins, we need to sync here
-        // to figure out the winner.
-        synchronized (state.getConnectionMutex()) {
-            if (state.getConnection() != this) {
-                LOG.debug("Killing previous stale connection: {}", state.getConnection().getRemoteAddress());
-                state.getConnection().stop();
-                LOG.debug("Connection {} taking over previous connection: {}", getRemoteAddress(), state.getConnection().getRemoteAddress());
-                state.setConnection(this);
-                state.reset(info);
+        // Only this transport knows the state until the broker has authenticated the
+        // connect, see claimConnectionId.
+        TransportConnectionState state = new TransportConnectionState(info, this);
+        state.incrementReference();
+        // A transport can hand over its commands on several threads, as HTTP does, so two
+        // connects with the same id can get here together. The check and the note of the
+        // connect are one step, and the second connect is refused before it changes anything.
+        synchronized (this) {
+            for (TransportConnectionState registered : listConnectionStates()) {
+                if (registered.getInfo().getConnectionId().equals(info.getConnectionId())) {
+                    throw new IllegalStateException("This connection has already been added.");
+                }
+            }
+            if (!connecting.add(info.getConnectionId())) {
+                throw new IllegalStateException("This connection has already been added.");
             }
         }
-        registerConnectionState(info.getConnectionId(), state);
+        boolean accepted = false;
+        try {
+            setUpConnection(info, state);
+            accepted = true;
+        } finally {
+            if (!accepted) {
+                // Not the state of another connection that uses the same id.
+                brokerConnectionStates.remove(info.getConnectionId(), state);
+            }
+            synchronized (this) {
+                connecting.remove(info.getConnectionId());
+            }
+        }
+        if (info.isManageable()) {
+            // send ConnectionCommand
+            ConnectionControl command = this.connector.getConnectionControl();
+            command.setFaultTolerant(broker.isFaultTolerantConfiguration());
+            if (info.isFailoverReconnect()) {
+                command.setRebalanceConnection(false);
+            }
+            dispatchAsync(command);
+        }
+        return null;
+    }
+
+    /**
+     * Has the broker accept the connect and registers its state with this transport after
+     * that. The other commands of the transport find the connection through that registration.
+     * While the connect is authenticated, or waits for the connection that it replaces, they
+     * therefore cannot begin a transaction or add a consumer on it: if the connect is refused,
+     * nothing would remove those again.
+     */
+    private void setUpConnection(ConnectionInfo info, TransportConnectionState state) throws Exception {
         LOG.debug("Setting up new connection id: {}, address: {}, info: {}",
                 info.getConnectionId(), getRemoteAddress(), info);
         this.faultTolerantConnection = info.isFaultTolerant();
         // Setup the context.
         String clientId = info.getClientId();
-        context = new ConnectionContext();
+        ConnectionContext context = new ConnectionContext();
         context.setBroker(broker);
         context.setClientId(clientId);
         context.setClientMaster(info.isClientMaster());
@@ -967,7 +1156,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         this.manageable = info.isManageable();
         context.setConnectionState(state);
         state.setContext(context);
-        state.setConnection(this);
+        this.context = context;
         if (info.getClientIp() == null) {
             info.setClientIp(getRemoteAddress());
         }
@@ -978,10 +1167,6 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             // continue the required extra setup for any network connections
             addNetworkConnection();
         } catch (Exception e) {
-            synchronized (brokerConnectionStates) {
-                brokerConnectionStates.remove(info.getConnectionId());
-            }
-            unregisterConnectionState(info.getConnectionId());
             LOG.warn("Failed to add Connection id={}, clientId={}, clientIP={} due to {}",
                     info.getConnectionId(), clientId, info.getClientIp(), e.getLocalizedMessage());
             //AMQ-6561 - stop for all exceptions on addConnection
@@ -989,16 +1174,11 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             delayedStop(2000, "Failed with SecurityException: " + e.getLocalizedMessage(), e);
             throw e;
         }
-        if (info.isManageable()) {
-            // send ConnectionCommand
-            ConnectionControl command = this.connector.getConnectionControl();
-            command.setFaultTolerant(broker.isFaultTolerantConfiguration());
-            if (info.isFailoverReconnect()) {
-                command.setRebalanceConnection(false);
-            }
-            dispatchAsync(command);
+        registerConnectionState(info.getConnectionId(), state);
+        // A stop that was asked for during the connect did not find this connection to mark it.
+        if (stopping.get()) {
+            context.getStopping().set(true);
         }
-        return null;
     }
 
     @Override
@@ -1042,7 +1222,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
                     // If we are the last reference, we should remove the state
                     // from the broker.
                     if (state.decrementReference() == 0) {
-                        brokerConnectionStates.remove(id);
+                        brokerConnectionStates.remove(id, state);
                     }
                 }
             }
@@ -1295,9 +1475,38 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         // do not stop task the task runner factories (taskRunnerFactory, stopTaskRunnerFactory)
         // as their lifecycle is handled elsewhere
 
+        // Read before the stop is asked for, so that its end is not missed.
+        CountDownLatch stop = stopAttempt();
         stopAsync();
-        while (!stopped.await(5, TimeUnit.SECONDS)) {
-            LOG.info("The connection to '{}' is taking a long time to shutdown.", transport.getRemoteAddress());
+        while (stop != null) {
+            if (!stop.await(5, TimeUnit.SECONDS)) {
+                LOG.info("The connection to '{}' is taking a long time to shutdown.", transport.getRemoteAddress());
+            } else if (stopped.getCount() == 0) {
+                stop = null;
+            } else {
+                // That stop found no thread to run on, and nothing runs its cleanup. Wait on
+                // only if another stop has started since, otherwise the connection stays open.
+                stop = stopUnderWay();
+            }
+        }
+    }
+
+    /**
+     * @return the latch that the stop that is under way releases when it ends. Without a stop
+     *         under way it is the latch of the next one.
+     */
+    private CountDownLatch stopAttempt() {
+        synchronized (stopAttemptLock) {
+            return stopAttempt;
+        }
+    }
+
+    /**
+     * @return the latch of the stop that is under way, or null if there is none
+     */
+    private CountDownLatch stopUnderWay() {
+        synchronized (stopAttemptLock) {
+            return stopAsked ? stopAttempt : null;
         }
     }
 
@@ -1306,19 +1515,13 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             status.compareAndSet(STARTING, PENDING_STOP);
             transportException.set(cause);
             try {
-                stopTaskRunnerFactory.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            Thread.sleep(waitTime);
-                            stopAsync();
-                            LOG.info("Stopping {} because {}", transport.getRemoteAddress(), reason);
-                        } catch (InterruptedException e) {
-                        }
-                    }
-                });
-            } catch (Throwable t) {
-                LOG.warn("Cannot create stopAsync. This exception will be ignored.", t);
+                broker.getScheduler().executeAfterDelay(() -> executeStopTask(() -> {
+                    stopAsync();
+                    LOG.info("Stopping {} because {}", transport.getRemoteAddress(), reason);
+                }), waitTime);
+            } catch (IllegalStateException e) {
+                // The broker has stopped its scheduler and will close its connectors.
+                LOG.debug("Could not schedule delayed stop for {}", this, e);
             }
         }
     }
@@ -1346,36 +1549,110 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             }
             return;
         }
-        if (stopping.compareAndSet(false, true)) {
-            // Let all the connection contexts know we are shutting down
-            // so that in progress operations can notice and unblock.
+        CountDownLatch attempt = beginStop();
+        if (attempt != null) {
+            // Listed before the cleanup has a thread: while it runs it can keep the monitor
+            // of this list for long.
             var connectionStates = listConnectionStates();
-            for (var cs : connectionStates) {
-                var connectionContext = cs.getContext();
-                if (connectionContext != null) {
-                    connectionContext.getStopping().set(true);
+            boolean stopRuns = executeStopTask(() -> {
+                // Before the lock: a command that waits for space holds it until it sees the mark.
+                markStopping(connectionStates);
+                // A connect that was being set up when the stop was asked for is listed only now.
+                markStopping(listConnectionStates());
+                serviceLock.writeLock().lock();
+                try {
+                    doStop();
+                } catch (Throwable e) {
+                    LOG.debug("Error occurred while shutting down a connection {}", this, e);
+                } finally {
+                    serviceLock.writeLock().unlock();
+                    stopped.countDown();
+                    attempt.countDown();
                 }
-            }
-            try {
-                stopTaskRunnerFactory.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        serviceLock.writeLock().lock();
-                        try {
-                            doStop();
-                        } catch (Throwable e) {
-                            LOG.debug("Error occurred while shutting down a connection {}", this, e);
-                        } finally {
-                            stopped.countDown();
-                            serviceLock.writeLock().unlock();
-                        }
-                    }
-                });
-            } catch (Throwable t) {
-                LOG.warn("Cannot create async transport stopper thread. This exception is ignored. Not waiting for stop to complete", t);
-                stopped.countDown();
+            });
+            if (stopRuns) {
+                // As before, the connection is marked when this method returns.
+                markStopping(connectionStates);
+            } else {
+                // Nothing runs the cleanup, so stopped stays as it is and the connection is not
+                // marked as stopping: it is open and works on. The shutdown of the broker and
+                // a connect that takes over wait for this stop, and they are told that it has
+                // ended. The next stop tries again: until the connection is closed it keeps
+                // its connection id, and the client cannot reconnect.
+                synchronized (stopAttemptLock) {
+                    stopAttempt = new CountDownLatch(1);
+                    stopAsked = false;
+                }
+                attempt.countDown();
             }
         }
+    }
+
+    /**
+     * @return the latch to release when the stop ends, or null if a stop is under way or has run
+     */
+    private CountDownLatch beginStop() {
+        synchronized (stopAttemptLock) {
+            if (stopAsked) {
+                return null;
+            }
+            stopAsked = true;
+            return stopAttempt;
+        }
+    }
+
+    /**
+     * Marks the connection and its contexts as stopping, for a stop that has a thread for the
+     * cleanup.
+     */
+    private void markStopping(List<TransportConnectionState> connectionStates) {
+        stopping.set(true);
+        // Let all the connection contexts know we are shutting down
+        // so that in progress operations can notice and unblock.
+        for (var cs : connectionStates) {
+            var connectionContext = cs.getContext();
+            if (connectionContext != null) {
+                connectionContext.getStopping().set(true);
+            }
+        }
+    }
+
+    /**
+     * Runs the task on another thread, never on the calling one.
+     *
+     * @return false if the task does not run because there is no thread for it
+     */
+    private boolean executeStopTask(Runnable task) {
+        Thread caller = Thread.currentThread();
+        try {
+            try {
+                stopTaskRunnerFactory.execute(() -> {
+                    if (Thread.currentThread() == caller) {
+                        // CallerRunsPolicy must not block a command holding the service read lock
+                        // or the broker scheduler that dispatches delayed stops.
+                        startStopThread(task);
+                    } else {
+                        task.run();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                // Cleanup is already requested. Run it rather than signal completion without it.
+                LOG.debug("Stop task rejected for {}", this, e);
+                startStopThread(task);
+            }
+            return true;
+        } catch (Throwable t) {
+            // Such as an OutOfMemoryError when the JVM cannot create a thread. The broker
+            // scheduler calls this too, and an error would end it for every other task.
+            LOG.warn("Cannot stop {} on another thread. This exception is ignored.", this, t);
+            return false;
+        }
+    }
+
+    private static void startStopThread(Runnable task) {
+        Thread thread = new Thread(task, "ActiveMQ Transport Stop");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override
@@ -1612,23 +1889,33 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         // connection has authenticated is a client promoting itself after the fact; where
         // network connection authorization is configured that is refused outright, as the
         // decision was taken without the flag.
-        var connectionStates = listConnectionStates();
-        for (var cs : connectionStates) {
-            var securityContext = cs.getContext().getSecurityContext();
-            if (securityContext == null || !securityContext.isNetworkConnectionAuthorizationRequired()) {
-                LOG.debug("Network connection authorization not configured for {}", getRemoteAddress());
-                continue;
+        // The check and the flag are one step with the note that a connect takes of itself:
+        // a connect that is being set up may have read the flag already, and it is not known
+        // yet whether its login requires the authorization, so the BrokerInfo is refused.
+        synchronized (this) {
+            if (!connecting.isEmpty()) {
+                LOG.warn("Rejecting BrokerInfo from {}: a connection is being set up", getRemoteAddress());
+                throw new IOException("BrokerInfo received during a connect from " + getRemoteAddress()
+                        + "; network connections must send BrokerInfo first");
             }
-            LOG.warn("Rejecting BrokerInfo from {}: user {} authenticated before declaring a network connection",
-                    getRemoteAddress(), securityContext.getUserName());
-            throw new IOException("BrokerInfo received after authentication from " + getRemoteAddress()
-                    + "; network connections must send BrokerInfo first");
-        }
+            var connectionStates = listConnectionStates();
+            for (var cs : connectionStates) {
+                var securityContext = cs.getContext().getSecurityContext();
+                if (securityContext == null || !securityContext.isNetworkConnectionAuthorizationRequired()) {
+                    LOG.debug("Network connection authorization not configured for {}", getRemoteAddress());
+                    continue;
+                }
+                LOG.warn("Rejecting BrokerInfo from {}: user {} authenticated before declaring a network connection",
+                        getRemoteAddress(), securityContext.getUserName());
+                throw new IOException("BrokerInfo received after authentication from " + getRemoteAddress()
+                        + "; network connections must send BrokerInfo first");
+            }
 
-        this.brokerInfo = info;
-        networkConnection = true;
-        for (TransportConnectionState cs : connectionStates) {
-            cs.getContext().setNetworkConnection(true);
+            this.brokerInfo = info;
+            networkConnection = true;
+            for (TransportConnectionState cs : connectionStates) {
+                cs.getContext().setNetworkConnection(true);
+            }
         }
         return null;
     }
@@ -1774,9 +2061,10 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             synchronized (producerExchanges) {
                 result = new ProducerBrokerExchange();
                 TransportConnectionState state = lookupConnectionState(id);
-                context = state.getContext();
-                result.setConnectionContext(context);
-                if (context.isReconnect() || (context.isNetworkConnection() && connector.isAuditNetworkProducers())) {
+                ConnectionContext connectionContext = state.getContext();
+                context = connectionContext;
+                result.setConnectionContext(connectionContext);
+                if (connectionContext.isReconnect() || (connectionContext.isNetworkConnection() && connector.isAuditNetworkProducers())) {
                     result.setLastStoredSequenceId(brokerService.getPersistenceAdapter().getLastProducerSequenceId(id));
                 }
                 SessionState ss = state.getSessionState(id.getParentId());
@@ -1812,8 +2100,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         if (result == null) {
             synchronized (consumerExchanges) {
                 result = new ConsumerBrokerExchange();
-                context = connectionState.getContext();
-                result.setConnectionContext(context);
+                ConnectionContext connectionContext = connectionState.getContext();
+                context = connectionContext;
+                result.setConnectionContext(connectionContext);
                 SessionState ss = connectionState.getSessionState(id.getParentId());
                 if (ss != null) {
                     ConsumerState cs = ss.getConsumerState(id);
@@ -1874,6 +2163,108 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         }
         broker.processConsumerControl(consumerExchange, control);
         return null;
+    }
+
+    /**
+     * Makes this the connection that uses the connection id in the broker. A connection that
+     * uses the id already is stopped first: a client that reconnects keeps its connection id,
+     * and the broker may not have noticed yet that the old connection is dead. If several
+     * connect at the same time, the last one wins.
+     * <p>
+     * The RegionBroker calls this, so the plugins that authenticate have accepted the connect.
+     *
+     * @throws Exception if the id is in use by a connection that cannot be taken over or does
+     *         not finish closing in time
+     */
+    public void claimConnectionId(ConnectionContext context, TransportConnectionState state) throws Exception {
+        ConnectionId id = state.getInfo().getConnectionId();
+        SecurityContext securityContext = context.getSecurityContext();
+        boolean hasSecurityContext = securityContext != null;
+        String identity = hasSecurityContext ? securityContext.getConnectionTakeoverIdentity() : context.getUserName();
+        state.setTakeoverIdentity(identity, hasSecurityContext);
+        long timeout = brokerService.getConnectionTakeoverTimeout();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        TransportConnectionState existing;
+        while ((existing = (TransportConnectionState) brokerConnectionStates.putIfAbsent(id, state)) != null) {
+            TransportConnection previous = existing.getConnection();
+            if (previous == this) {
+                // processAddConnection refuses a second connect of this transport with the
+                // same id. Should one get here anyway, it must not stop its own transport
+                // and wait for that: the command that waits holds a lock that stopping needs.
+                throw new IllegalStateException("This connection has already been added.");
+            }
+            // Read before the stop is asked for, so that its end is not missed. It also ends
+            // when it finds no thread to run on, and the id is still in use then.
+            CountDownLatch stopOfPrevious = previous.stopAttempt();
+            // A connection that is closing already only has to finish, whoever it belongs to.
+            if (!previous.isStopping()) {
+                if (brokerService.isConnectionTakeoverSameUserOnly()) {
+                    String previousIdentity = existing.getTakeoverIdentity();
+                    boolean previousHasSecurityContext = existing.hasTakeoverSecurityContext();
+                    boolean neitherHasSecurityContext = !hasSecurityContext && !previousHasSecurityContext;
+                    boolean known = hasSecurityContext && previousHasSecurityContext
+                            && identity != null && !identity.isEmpty()
+                            && previousIdentity != null && !previousIdentity.isEmpty();
+                    // Preserve the username comparison without authentication, never for an unresolved login.
+                    if (!(neitherHasSecurityContext || known) || !Objects.equals(identity, previousIdentity)) {
+                        if (known) {
+                            brokerService.countInvalidConnectionUserIdTakeover();
+                        }
+                        LOG.debug("Refused connection {} from {} as user {}: the id is in use by user {} from {}",
+                                id, getRemoteAddress(), identity, previousIdentity, previous.getRemoteAddress());
+                        connectionIdInUse = true;
+                        throw new IllegalArgumentException("Invalid connection id.");
+                    }
+                }
+                LOG.debug("Connection {} from {} is taking over from {}", id, getRemoteAddress(),
+                        previous.getRemoteAddress());
+                // A stop that is under way only has to get a thread, it is not asked for again.
+                if (previous.stopUnderWay() == null && !stopForTakeover(previous)) {
+                    LOG.info("Refused connection {} from {}: no thread was free to stop the previous connection from {}",
+                            id, getRemoteAddress(), previous.getRemoteAddress());
+                    throw connectionIdNotAvailable();
+                }
+            }
+            if (!stopOfPrevious.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+                    || brokerConnectionStates.get(id) == existing) {
+                LOG.info("Refused connection {} from {}: the previous connection from {} did not release its connection id during shutdown (timeout {} ms)",
+                        id, getRemoteAddress(), previous.getRemoteAddress(), timeout);
+                throw connectionIdNotAvailable();
+            }
+        }
+    }
+
+    /**
+     * Has another thread tell the connection that a connect replaces to stop. stopAsync waits
+     * for a command that the connection is busy with, such as its own close, and that can take
+     * longer than the connect may wait. The thread of the connect therefore never calls it. A
+     * thread pool that is full can hand a task back to the thread that submits it, so the task
+     * checks which thread it is on.
+     *
+     * @return false if no other thread took the task
+     */
+    private boolean stopForTakeover(TransportConnection previous) {
+        Thread connecting = Thread.currentThread();
+        AtomicBoolean handedBack = new AtomicBoolean();
+        try {
+            stopTaskRunnerFactory.execute(() -> {
+                if (Thread.currentThread() == connecting) {
+                    handedBack.set(true);
+                } else {
+                    previous.stopAsync();
+                }
+            });
+        } catch (Throwable e) {
+            LOG.debug("Could not schedule the stop of {}", previous, e);
+            return false;
+        }
+        return !handedBack.get();
+    }
+
+    /** The answer to a connect whose connection id another connection has not let go of in time. */
+    private jakarta.jms.IllegalStateException connectionIdNotAvailable() {
+        connectionIdInUse = true;
+        return new jakarta.jms.IllegalStateException("The connection id is not available yet, try again later.");
     }
 
     protected synchronized TransportConnectionState registerConnectionState(ConnectionId connectionId,

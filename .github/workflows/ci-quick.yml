@@ -86,6 +86,16 @@ jobs:
           java-version: 25
           distribution: temurin
           cache: 'maven'
+
+      - name: Environment diagnostics
+        run: |
+          uname -a
+          df -hT
+          df -i
+          java -version
+          mvn -version
+          findmnt -T .
+
       - name: Test
         run: mvn -B -e -fae verify -Pactivemq.tests-quick -Dsurefire.rerunFailingTestsCount=3
       - name: Upload Test Results
